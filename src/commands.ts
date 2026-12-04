@@ -61,13 +61,13 @@ export const EFFORT_CHOICES = [EFFORT_DEFAULT, ...new Set([...EFFORT_LEVELS.clau
 // hand would run at a level other than the one shown in `list`. Refuse up front.
 // No xhigh capability (which ultracode also needs): 3.x, Opus 4.0/4.1/4.5/4.6,
 // Sonnet 4.x, Haiku 4.5 — the CLI runs xhigh at high and ignores ultracode.
-const NO_ULTRACODE_RE = /claude-3|haiku-[34]|sonnet-4|opus-4(?:-[0156])?(?:-\d{8})?(?![-.]?\d)/i;
+const NO_ULTRACODE_RE = /claude-3(?!\d)|haiku-[34]|sonnet-4|opus-4(?:[-.][0156])?(?:-\d{8})?(?![-.]?\d)/i;
 // No max capability: Opus 4.0/4.1/4.5 (the CLI runs max at high). Opus 4.6+
 // and the 5.x models take max; the no-effort models below are refused earlier.
-const NO_MAX_RE = /opus-4(?:-[015])?(?:-\d{8})?(?![-.]?\d)/i;
+const NO_MAX_RE = /opus-4(?:[-.][015])?(?:-\d{8})?(?![-.]?\d)/i;
 // No effort parameter at all — the CLI drops any --effort: 3.x, Sonnet 4.0/4.5
 // (dated snapshots included; Sonnet 4.6 takes effort), Haiku 3.x/4.5.
-const NO_EFFORT_RE = /claude-3-|haiku-[34]|sonnet-4(?:-[05])?(?:-\d{8})?(?![-.]?\d)/i;
+const NO_EFFORT_RE = /claude-3(?!\d)|haiku-[34]|sonnet-4(?:[-.][05])?(?:-\d{8})?(?![-.]?\d)/i;
 
 /** Validate an effort for an engine + (resolved) model. Returns an error
  *  string in the `help` style, or undefined when it is fine. */
@@ -103,11 +103,12 @@ export const USAGE = [
 
 /** Validate + build an answer command (shared by text and slash surfaces). */
 export function buildAnswerCommand(target: string | undefined, spec: string | undefined): Command {
-  if (!target) return { kind: 'help', error: 'answer needs a target — `answer <name> <choice>`' };
+  const t = target?.trim();
+  if (!t) return { kind: 'help', error: 'answer needs a target — `answer <name> <choice>`' };
   if (!spec || !spec.trim()) {
     return { kind: 'help', error: 'answer needs a choice — a number (`2`), `1,3`, `text: …`, or `esc`' };
   }
-  return { kind: 'answer', target, spec: spec.trim() };
+  return { kind: 'answer', target: t, spec: spec.trim() };
 }
 
 /**
@@ -119,8 +120,9 @@ export function buildAnswerCommand(target: string | undefined, spec: string | un
  */
 export function modelSlug(model: string): string {
   let s = model.toLowerCase();
+  s = s.replace(/(?:-v\d+)?:\d+$/, ''); // bedrock revision suffix (…-v1:0)
   s = s.split('/').pop() ?? s; // provider paths
-  s = s.split(':').pop() ?? s; // bedrock-style ids
+  s = s.split(':').pop() ?? s; // provider:model prefixes
   s = s.replace(/^.*\banthropic\./, ''); // us.anthropic. / global.anthropic.
   s = s.replace(/^claude-?/, '');
   s = s.replace(/-\d{8}$/, ''); // dated snapshot suffix (…-20250805)
@@ -131,11 +133,12 @@ export function modelSlug(model: string): string {
 const PRESS_MAX_KEYS = 20;
 
 export function buildPressCommand(target: string | undefined, keys: string | undefined): Command {
-  if (!target) return { kind: 'help', error: 'press needs a target — `press <name> <keys…>`' };
+  const t = target?.trim();
+  if (!t) return { kind: 'help', error: 'press needs a target — `press <name> <keys…>`' };
   const list = (keys ?? '').trim().split(/\s+/).filter(Boolean);
   if (list.length === 0) return { kind: 'help', error: 'press needs keys — e.g. `press scout 1 enter` or `press scout esc`' };
   if (list.length > PRESS_MAX_KEYS) return { kind: 'help', error: `at most ${PRESS_MAX_KEYS} keys per press` };
-  return { kind: 'press', target, keys: list };
+  return { kind: 'press', target: t, keys: list };
 }
 
 /**
@@ -186,49 +189,53 @@ export function buildSpawnCommand(model: string | undefined, friendly?: string, 
     return { kind: 'help', error: `bad name \`${friendly}\` — use 1-24 chars of [A-Za-z0-9-]` };
   }
   if (!model) return { kind: 'help', error: 'model is required — e.g. `spawn fable-5-1`, `spawn opus-5-5`, `spawn sonnet-5-5 name=scout`, or `spawn gpt-5.6-luna` (codex)' };
-  if (!MODEL_RE.test(model)) return { kind: 'help', error: `bad model \`${model}\`` };
-  if (engine !== undefined && !ENGINES.includes(engine as Engine)) {
+  const normEngine = engine?.toLowerCase();
+  const normEffort = effort?.toLowerCase();
+  if (normEngine !== undefined && !ENGINES.includes(normEngine as Engine)) {
     return { kind: 'help', error: `engine \`${engine}\` not supported — ${ENGINES.map((e) => `\`${e}\``).join(' or ')}` };
   }
-  const eng: Engine = (engine as Engine | undefined) ?? inferEngine(model);
-  const checkEffort = (resolved: string): Command | undefined => {
-    const error = effort === undefined ? undefined : effortError(effort, eng, resolved);
-    return error ? { kind: 'help', error } : undefined;
-  };
-  if (eng === 'codex') return checkEffort(model) ?? { kind: 'spawn', model, friendly, engine: 'codex', effort };
-  if (isBareFamilyAlias(model)) {
+  const eng: Engine = (normEngine as Engine | undefined) ?? inferEngine(model);
+  if (eng !== 'codex' && isBareFamilyAlias(model)) {
     return {
       kind: 'help',
       error: `bare \`${model}\` is retired — say which version: ${MODEL_CHOICES.map((c) => `\`${c}\``).join(', ')}, or a full id like \`claude-fable-5-1\``,
     };
   }
+  if (!MODEL_RE.test(model)) return { kind: 'help', error: `bad model \`${model}\`` };
+  const checkEffort = (resolved: string): Command | undefined => {
+    const error = normEffort === undefined ? undefined : effortError(normEffort, eng, resolved);
+    return error ? { kind: 'help', error } : undefined;
+  };
+  if (eng === 'codex') return checkEffort(model) ?? { kind: 'spawn', model, friendly, engine: 'codex', effort: normEffort };
   const resolved = resolveModel(model);
-  return checkEffort(resolved) ?? { kind: 'spawn', model: resolved, friendly, engine: 'claude', effort };
+  return checkEffort(resolved) ?? { kind: 'spawn', model: resolved, friendly, engine: 'claude', effort: normEffort };
 }
 
 export function buildStopCommand(target: string | undefined): Command {
-  if (!target) return { kind: 'help', error: 'stop needs a target — `stop <name>`' };
-  return { kind: 'stop', target };
+  const t = target?.trim();
+  if (!t) return { kind: 'help', error: 'stop needs a target — `stop <name>`' };
+  return { kind: 'stop', target: t };
 }
 
 export const PEEK_DEFAULT_LINES = 20;
 export const PEEK_MAX_LINES = 400;
 
 export function buildPeekCommand(target: string | undefined, lines?: number | string): Command {
-  if (!target) return { kind: 'help', error: 'peek needs a target — `peek <name>`' };
-  if (lines === undefined || lines === '') return { kind: 'peek', target };
+  const t = target?.trim();
+  if (!t) return { kind: 'help', error: 'peek needs a target — `peek <name>`' };
+  if (lines === undefined || (typeof lines === 'string' && !lines.trim())) return { kind: 'peek', target: t };
   const n = typeof lines === 'number' ? lines : Number(lines);
   if (!Number.isFinite(n) || !Number.isInteger(n) || n < 1 || n > PEEK_MAX_LINES) {
     return { kind: 'help', error: `lines must be a whole number from 1 to ${PEEK_MAX_LINES}` };
   }
-  return { kind: 'peek', target, lines: n };
+  return { kind: 'peek', target: t, lines: n };
 }
 
-/** Strip leading mention tokens (@cc-spawner …) and normalize whitespace. */
+/** Strip leading mention tokens (@cc-spawner … or raw <@123>) and normalize whitespace. */
 function stripMentions(cleanContent: string): string {
   const tokens = cleanContent.trim().split(/\s+/);
   let i = 0;
-  while (i < tokens.length && tokens[i].startsWith('@')) i++;
+  while (i < tokens.length && /^(?:@|<@!?\d+>)/.test(tokens[i])) i++;
   return tokens.slice(i).join(' ');
 }
 
@@ -245,9 +252,10 @@ export function parseCommand(cleanContent: string): Command {
       let engine: string | undefined;
       let effort: string | undefined;
       for (const tok of tokens.slice(1)) {
-        const kv = tok.match(/^([a-z]+)=(.*)$/);
+        const kv = tok.match(/^([a-z]+)=(.*)$/i);
         if (kv) {
-          const [, key, value] = kv;
+          const key = kv[1].toLowerCase();
+          const value = kv[2];
           if (key === 'name') {
             friendly = value;
           } else if (key === 'engine') {

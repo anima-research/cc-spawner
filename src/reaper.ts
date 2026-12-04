@@ -18,29 +18,50 @@ import { hasSession, killSession, listSessions } from './tmux.js';
 const log = (msg: string) => console.log(`${new Date().toISOString()} [reaper] ${msg}`);
 
 function formatDuration(ms: number): string {
-  const minutes = Math.round(ms / 60_000);
+  const minutes = Math.max(0, Math.round(ms / 60_000));
   if (minutes < 60) return `${minutes}m`;
   const hours = Math.round((minutes / 60) * 10) / 10;
   return `${hours}h`;
 }
 
+export interface ReaperDeps {
+  hasSession: (name: string) => Promise<boolean>;
+  killSession: (name: string) => Promise<void>;
+  listSessions: () => Promise<string[]>;
+  lastActivityMs: (entry: BotEntry) => number;
+  now: () => number;
+}
+
+const DEFAULT_DEPS: ReaperDeps = {
+  hasSession,
+  killSession,
+  listSessions,
+  lastActivityMs,
+  now: () => Date.now(),
+};
+
 export class Reaper {
+  private readonly deps: ReaperDeps;
+
   constructor(
     private readonly registry: Registry,
     private readonly client: PortalClient,
     private readonly config: SpawnerConfig,
-  ) {}
+    deps?: Partial<ReaperDeps>,
+  ) {
+    this.deps = { ...DEFAULT_DEPS, ...deps };
+  }
 
   /** Startup: align registry with tmux reality. Silent (no channel spam). */
   async reconcile(): Promise<void> {
     for (const entry of this.registry.alive()) {
-      if (!(await hasSession(entry.tmuxSession))) {
+      if (!(await this.deps.hasSession(entry.tmuxSession))) {
         log(`reconcile: ${entry.personaName} tmux session gone — marking died`);
-        this.registry.update(entry, { status: 'reaped', endReason: 'died' });
+        this.registry.update(entry, { status: 'reaped', endReason: 'died', pendingQuestion: undefined });
       }
     }
     const known = new Set(this.registry.alive().map((e) => e.tmuxSession));
-    for (const session of await listSessions()) {
+    for (const session of await this.deps.listSessions()) {
       if (session.startsWith('cc-') && !known.has(session)) {
         log(`reconcile: unknown tmux session ${session} (cc- prefix, not in registry) — leaving it alone`);
       }
@@ -58,20 +79,21 @@ export class Reaper {
   }
 
   private async check(entry: BotEntry): Promise<void> {
-    if (!(await hasSession(entry.tmuxSession))) {
+    if (!(await this.deps.hasSession(entry.tmuxSession))) {
       log(`${entry.personaName}: session died`);
-      this.registry.update(entry, { status: 'reaped', endReason: 'died' });
+      this.registry.update(entry, { status: 'reaped', endReason: 'died', pendingQuestion: undefined });
       await this.post(entry, `${entry.personaName} exited on its own (tmux session gone). Respawn with \`spawn ${entry.model} name=${entry.suffix}\` to revive the same identity.`);
+      await this.releaseChannel(entry);
       return;
     }
-    const idleMs = Date.now() - lastActivityMs(entry);
+    const idleMs = this.deps.now() - this.deps.lastActivityMs(entry);
     if (idleMs <= this.config.inactivityMs) return;
 
     const idle = formatDuration(idleMs);
     log(`${entry.personaName}: idle ${idle} — reaping`);
     await this.post(entry, `Reaping ${entry.personaName} — no public activity for ~${idle}. Its identity is kept; \`spawn ${entry.model} name=${entry.suffix}\` revives it.`);
-    await killSession(entry.tmuxSession);
-    this.registry.update(entry, { status: 'reaped', endReason: 'reaped-idle' });
+    await this.deps.killSession(entry.tmuxSession);
+    this.registry.update(entry, { status: 'reaped', endReason: 'reaped-idle', pendingQuestion: undefined });
     await this.releaseChannel(entry);
   }
 

@@ -84,20 +84,33 @@ const BOX_PREFIX_RE = /^\s*│\s?/;
 /** Parse a captured tmux pane for an open tool-permission prompt. Shape:
  *  separator · title line · boxed command/diff · description · optional
  *  warning · "Do you want to proceed?" · numbered options · "Esc to cancel". */
-function parsePermissionPane(lines: string[]): PaneDialog {
-  const qIdx = lines.findIndex((l) => PERM_QUESTION_RE.test(l));
-  if (qIdx === -1) return { kind: 'none' };
-  const options: { label: string }[] = [];
-  let sawFooter = false;
-  for (let i = qIdx + 1; i < lines.length; i++) {
+export function parsePermissionPane(lines: string[]): PaneDialog {
+  let footerIdx = -1;
+  for (let i = lines.length - 1; i >= 0; i--) {
     if (PERM_FOOTER_RE.test(lines[i])) {
-      sawFooter = true;
+      footerIdx = i;
       break;
     }
+  }
+  if (footerIdx === -1) return { kind: 'none' };
+
+  let qIdx = -1;
+  for (let i = footerIdx - 1; i >= 0; i--) {
+    if (SEPARATOR_RE.test(lines[i].trim())) break;
+    if (PERM_QUESTION_RE.test(lines[i])) {
+      qIdx = i;
+      break;
+    }
+  }
+  if (qIdx === -1) return { kind: 'none' };
+
+  const options: { label: string }[] = [];
+  for (let i = qIdx + 1; i < footerIdx; i++) {
     const m = lines[i].match(OPTION_RE);
     if (m) options.push({ label: m[2].trim() });
   }
-  if (!sawFooter || options.length === 0) return { kind: 'none' };
+  if (options.length === 0) return { kind: 'none' };
+
   let sepIdx = -1;
   for (let j = qIdx - 1; j >= 0; j--) {
     if (SEPARATOR_RE.test(lines[j].trim())) {
@@ -121,23 +134,67 @@ function parsePermissionPane(lines: string[]): PaneDialog {
 /** Parse a captured tmux pane for an open AskUserQuestion dialog or a tool
  *  permission prompt (both block the session; both are bridged). */
 export function parseDialogPane(pane: string): PaneDialog {
-  if (REVIEW_RE.test(pane)) return { kind: 'review' };
-  const lines = pane.split('\n');
-  const footerIdx = lines.findIndex((l) => FOOTER_RE.test(l));
-  if (footerIdx === -1) return parsePermissionPane(lines);
+  const lines = pane.split(/\r?\n/);
+  let footerIdx = -1;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (FOOTER_RE.test(lines[i])) {
+      footerIdx = i;
+      break;
+    }
+  }
+  let reviewIdx = -1;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (REVIEW_RE.test(lines[i])) {
+      reviewIdx = i;
+      break;
+    }
+  }
+  if (footerIdx === -1) {
+    if (reviewIdx !== -1) return { kind: 'review' };
+    return parsePermissionPane(lines);
+  }
 
   // Tab bar (multi-part) or single-part header line ("☐ Fruit") above the body.
+  // If no tab bar is present, stop at the top separator above the options so
+  // prior terminal scrollback doesn't bleed into the question or options.
   let headerIdx = -1;
   let parts: string[] | undefined;
+  let seenOpt = false;
   for (let i = footerIdx - 1; i >= 0; i--) {
+    const trimmed = lines[i].trim();
     if (TAB_BAR_RE.test(lines[i])) {
       headerIdx = i;
       if (lines[i].includes('Submit')) {
-        parts = [...lines[i].matchAll(/[☐☒]\s+([^☐☒✔←→]+?)(?=\s{2,}|$)/g)].map((m) => m[1].trim());
+        parts = [...lines[i].matchAll(/[☐☒✔]\s+([^☐☒✔←→]+?)(?=\s{2,}|$)/g)]
+          .map((m) => m[1].trim())
+          .filter((p) => p !== 'Submit');
+      }
+      break;
+    }
+    if (OPTION_RE.test(lines[i])) {
+      seenOpt = true;
+    } else if (seenOpt && SEPARATOR_RE.test(trimmed)) {
+      let tabAbove = -1;
+      for (let k = i - 1; k >= 0; k--) {
+        if (!lines[k].trim()) continue;
+        if (TAB_BAR_RE.test(lines[k])) tabAbove = k;
+        break;
+      }
+      if (tabAbove !== -1) {
+        headerIdx = tabAbove;
+        if (lines[tabAbove].includes('Submit')) {
+          parts = [...lines[tabAbove].matchAll(/[☐☒✔]\s+([^☐☒✔←→]+?)(?=\s{2,}|$)/g)]
+            .map((m) => m[1].trim())
+            .filter((p) => p !== 'Submit');
+        }
+      } else {
+        headerIdx = i;
       }
       break;
     }
   }
+
+  if (reviewIdx !== -1 && reviewIdx > headerIdx) return { kind: 'review' };
 
   const body = lines.slice(headerIdx + 1, footerIdx);
   const options: { label: string }[] = [];
@@ -236,6 +293,9 @@ export function parseAnswerSpec(body: string, q: PendingQ): ParsedAnswer {
   if (/^(esc|escape|dismiss|cancel)$/i.test(spec)) return { kind: 'esc' };
   const textMatch = spec.match(/^text:\s*(.*)$/is);
   if (textMatch) {
+    if (q.kind === 'permission') {
+      return { kind: 'error', error: `pick an option by number (1-${q.options.length}), \`yes\`/\`no\`, or \`esc\`` };
+    }
     const text = textMatch[1].trim();
     return text ? { kind: 'text', text } : { kind: 'error', error: 'empty custom text' };
   }
@@ -258,6 +318,10 @@ export function parseAnswerSpec(body: string, q: PendingQ): ParsedAnswer {
   if (exact !== -1) return { kind: 'digits', nums: [exact + 1] };
   const synonyms: Record<string, string> = { y: 'yes', ok: 'yes', allow: 'yes', approve: 'yes', proceed: 'yes', n: 'no', deny: 'no', reject: 'no' };
   const needle = synonyms[lc] ?? lc;
+  if (needle !== lc) {
+    const synExact = q.options.findIndex((o) => o.label.toLowerCase() === needle);
+    if (synExact !== -1) return { kind: 'digits', nums: [synExact + 1] };
+  }
   const prefixed = q.options.map((o, i) => ({ o, i })).filter(({ o }) => o.label.toLowerCase().startsWith(needle));
   if (prefixed.length === 1 && /^[a-z]/.test(needle)) return { kind: 'digits', nums: [prefixed[0].i + 1] };
   if (q.kind === 'permission') {

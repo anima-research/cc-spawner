@@ -52,6 +52,9 @@ export function isAllowed(invoker: Invoker, guildId: string | null, cfg: AuthCon
   if (!cfg.allowedGuilds.includes(guildId)) {
     return { ok: false, reason: 'this guild is not allow-listed for cc-spawner' };
   }
+  if (!invoker.id) {
+    return { ok: false, reason: 'missing invoker identity' };
+  }
   if (invoker.kind === 'resident') {
     // Residents get a dedicated allowlist; user legs (roles/ManageGuild) don't
     // apply to personas. Spawned hands are excluded upstream (actions.ts).
@@ -91,14 +94,16 @@ export class PortalRoleFetcher {
   async fetch(guildId: string, userId: string, username: string): Promise<string[] | undefined> {
     const key = `${guildId}:${userId}`;
     const hit = this.cache.get(key);
-    if (hit && Date.now() - hit.at < ROLE_CACHE_TTL_MS) return hit.roles;
+    if (hit && Date.now() - hit.at < ROLE_CACHE_TTL_MS) return [...hit.roles];
+    if (hit) this.cache.delete(key);
     try {
       const res = await this.client.call('list_members', { guildId, query: username });
-      if (!res.membersAvailable) return undefined; // partial roster — don't trust absence
+      if (!res?.membersAvailable || !Array.isArray(res.members)) return undefined; // partial roster — don't trust absence
       const member = res.members.find((m) => m.userId === userId);
       if (!member) return undefined;
-      this.cache.set(key, { roles: member.roles, at: Date.now() });
-      return member.roles;
+      const roles = [...member.roles];
+      this.cache.set(key, { roles, at: Date.now() });
+      return [...roles];
     } catch {
       return undefined;
     }
